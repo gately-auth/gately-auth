@@ -104,7 +104,7 @@ export interface EmailProvider {
 
 // ── Database adapter ──────────────────────────────────────────────────────────
 
-export type ModelName = "user" | "session" | "account" | "verification";
+export type ModelName = "user" | "session" | "account" | "verification" | "passkey";
 
 export type WhereClause = {
   field: string;

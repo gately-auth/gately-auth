@@ -274,7 +274,7 @@ export function myPlugin(): GatelyAuthPlugin {
 
 ## Database schema
 
-gately-auth creates five tables prefixed with `ga_` to avoid conflicts with your application tables:
+gately-auth creates these tables, prefixed with `ga_` to avoid conflicts with your application tables:
 
 | Table | Purpose |
 |-------|---------|
@@ -283,6 +283,7 @@ gately-auth creates five tables prefixed with `ga_` to avoid conflicts with your
 | `ga_accounts` | OAuth + credential accounts |
 | `ga_verifications` | Email verification tokens |
 | `ga_atomic` | One-time tokens (magic links, OTPs, password resets, OAuth state), attempt counters and rate limits |
+| `ga_passkeys` | Passkey public keys (only used by the passkeys plugin) |
 
 ### Why one-time tokens aren't in KV
 

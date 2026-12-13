@@ -1,13 +1,25 @@
 // ─────────────────────────────────────────────────────────────────────────────
-// Passkeys Plugin — WebAuthn / FIDO2 biometric authentication
-// Stores WebAuthn credential public keys in Cloudflare D1.
-// Enables FaceID, TouchID, Windows Hello, and hardware security keys.
+// Passkeys Plugin — WebAuthn / FIDO2 authentication
+// Stores credential public keys in Cloudflare D1 (ga_passkeys, migration 0003)
+// and verifies every ceremony with @simplewebauthn/server: signature,
+// challenge, origin, RP ID and signature counter.
 // ─────────────────────────────────────────────────────────────────────────────
 
+import {
+  generateRegistrationOptions,
+  verifyRegistrationResponse,
+  generateAuthenticationOptions,
+  verifyAuthenticationResponse,
+  type RegistrationResponseJSON,
+  type AuthenticationResponseJSON,
+  type AuthenticatorTransport,
+} from '@simplewebauthn/server';
+import { isoBase64URL, isoUint8Array } from "@simplewebauthn/server/helpers";
 import type { GatelyAuthPlugin, User } from '../types/index.js';
 import { GatelyAuthError } from '../error.js';
-import { generateId, generateRandomString } from '../crypto/index.js';
+import { generateId } from '../crypto/index.js';
 import { createSession } from '../session.js';
+import { setSessionCookie } from '../cookies.js';
 
 export interface PasskeysPluginConfig {
   /**
@@ -27,21 +39,42 @@ export interface PasskeysPluginConfig {
    * Timeout for WebAuthn ceremony in milliseconds. Default: 60000
    */
   timeout?: number;
+  /**
+   * Require user verification (biometric or PIN), not just presence.
+   * Default: false
+   */
+  requireUserVerification?: boolean;
 }
+
+interface StoredPasskey {
+  id: string;
+  userId: string;
+  credentialId: string;
+  publicKey: string;
+  counter: number;
+  transports: string | null;
+}
+
+/** Public keys are stored as "cose:<base64url>". Rows from the old plugin
+ *  stored the attestation object instead and can't be verified. */
+const KEY_PREFIX = 'cose:';
+const CHALLENGE_TTL = 300; // seconds
 
 /**
  * Passkeys Plugin
  *
  * Enables passwordless biometric authentication using WebAuthn/FIDO2.
- * Stores credential public keys in Cloudflare D1.
+ * Requires the ga_passkeys table (migration 0003).
  *
  * Adds these endpoints:
- *   POST /auth/passkeys/register/options   — get registration challenge
- *   POST /auth/passkeys/register/verify    — complete registration
- *   POST /auth/passkeys/authenticate/options — get auth challenge
- *   POST /auth/passkeys/authenticate/verify  — complete authentication
+ *   POST /auth/passkeys/register/options     — registration options (signed in)
+ *   POST /auth/passkeys/register/verify      — verify and save the passkey
+ *   POST /auth/passkeys/authenticate/options — authentication options + challengeId
+ *   POST /auth/passkeys/authenticate/verify  — verify and sign in
  *
- * Frontend: use @simplewebauthn/browser for the ceremony
+ * Frontend: use @simplewebauthn/browser. Pass the options responses to
+ * startRegistration({ optionsJSON }) / startAuthentication({ optionsJSON }),
+ * then POST the result (plus `challengeId` when authenticating) to verify.
  *
  * @example
  * ```ts
@@ -57,6 +90,24 @@ export function passkeysPlugin(config: PasskeysPluginConfig): GatelyAuthPlugin {
   const origins = config.origin
     ? (Array.isArray(config.origin) ? config.origin : [config.origin])
     : [`https://${config.rpId}`];
+  const requireUserVerification = config.requireUserVerification ?? false;
+
+  const parseTransports = (raw: string | null): AuthenticatorTransport[] | undefined => {
+    if (!raw) return undefined;
+    try {
+      return JSON.parse(raw) as AuthenticatorTransport[];
+    } catch {
+      return undefined;
+    }
+  };
+
+  const readJSON = async <T>(request: Request): Promise<T> => {
+    try {
+      return (await request.json()) as T;
+    } catch {
+      throw new GatelyAuthError('BAD_REQUEST', 'Invalid JSON body');
+    }
+  };
 
   return {
     id: 'passkeys',
@@ -81,158 +132,175 @@ export function passkeysPlugin(config: PasskeysPluginConfig): GatelyAuthPlugin {
     },
 
     endpoints: {
-      // ── GET registration challenge ────────────────────────────────────────
-      '/passkeys/register/options': async ({ request, session, atomic }) => {
+      // ── Registration options (must be signed in) ───────────────────────────
+      '/passkeys/register/options': async ({ request, session, db, atomic }) => {
         if (request.method !== 'POST') throw new GatelyAuthError('METHOD_NOT_ALLOWED');
         if (!session) throw new GatelyAuthError('UNAUTHORIZED');
 
-        const challenge = generateRandomString(32);
-        const challengeKey = `passkey:register:${session.user.id}`;
-        await atomic.put(challengeKey, challenge, 300); // 5 min TTL
+        const existing = await db.findMany<StoredPasskey>({
+          model: 'passkey',
+          where: [{ field: 'userId', value: session.user.id }],
+        });
 
-        return Response.json({
-          challenge,
-          rp: { id: config.rpId, name: config.rpName },
-          user: {
-            id: btoa(session.user.id),
-            name: session.user.email,
-            displayName: session.user.name ?? session.user.email,
-          },
-          pubKeyCredParams: [
-            { alg: -7, type: 'public-key' },   // ES256
-            { alg: -257, type: 'public-key' },  // RS256
-          ],
+        const options = await generateRegistrationOptions({
+          rpName: config.rpName,
+          rpID: config.rpId,
+          userName: session.user.email,
+          userDisplayName: session.user.name ?? session.user.email,
+          userID: isoUint8Array.fromUTF8String(session.user.id),
           timeout,
-          attestation: 'none',
+          attestationType: 'none',
+          excludeCredentials: existing.map((p) => ({
+            id: p.credentialId,
+            transports: parseTransports(p.transports),
+          })),
           authenticatorSelection: {
             residentKey: 'preferred',
-            userVerification: 'preferred',
+            userVerification: requireUserVerification ? 'required' : 'preferred',
           },
         });
+
+        await atomic.put(`passkey:register:${session.user.id}`, options.challenge, CHALLENGE_TTL);
+        return Response.json(options);
       },
 
-      // ── Verify registration ────────────────────────────────────────────────
+      // ── Verify registration and save the passkey ───────────────────────────
       '/passkeys/register/verify': async ({ request, session, db, atomic }) => {
         if (request.method !== 'POST') throw new GatelyAuthError('METHOD_NOT_ALLOWED');
         if (!session) throw new GatelyAuthError('UNAUTHORIZED');
 
-        const body = await request.json() as Record<string, unknown>;
-        const { id: credentialId, response: credResponse, type } = body as {
-          id: string;
-          response: { clientDataJSON: string; attestationObject: string };
-          type: string;
-        };
+        const response = await readJSON<RegistrationResponseJSON>(request);
+        const expectedChallenge = await atomic.take(`passkey:register:${session.user.id}`);
+        if (!expectedChallenge) {
+          throw new GatelyAuthError('VERIFICATION_TOKEN_EXPIRED', 'Registration challenge expired');
+        }
 
-        if (type !== 'public-key') throw new GatelyAuthError('BAD_REQUEST', 'Invalid credential type');
+        let verification;
+        try {
+          verification = await verifyRegistrationResponse({
+            response,
+            expectedChallenge,
+            expectedOrigin: origins,
+            expectedRPID: config.rpId,
+            requireUserVerification,
+          });
+        } catch {
+          throw new GatelyAuthError('INVALID_CREDENTIALS', 'Passkey registration could not be verified');
+        }
+        if (!verification.verified) {
+          throw new GatelyAuthError('INVALID_CREDENTIALS', 'Passkey registration could not be verified');
+        }
 
-        // Verify challenge
-        const challengeKey = `passkey:register:${session.user.id}`;
-        const storedChallenge = await atomic.take(challengeKey);
-        if (!storedChallenge) throw new GatelyAuthError('VERIFICATION_TOKEN_EXPIRED', 'Registration challenge expired');
+        const { credential, credentialDeviceType, credentialBackedUp } = verification.registrationInfo;
 
-        // Decode and verify clientDataJSON
-        const clientData = JSON.parse(atob(credResponse.clientDataJSON)) as {
-          type: string;
-          challenge: string;
-          origin: string;
-        };
+        const duplicate = await db.findOne<StoredPasskey>({
+          model: 'passkey',
+          where: [{ field: 'credentialId', value: credential.id }],
+        });
+        if (duplicate) throw new GatelyAuthError('BAD_REQUEST', 'Passkey already registered');
 
-        if (clientData.type !== 'webauthn.create') throw new GatelyAuthError('BAD_REQUEST', 'Invalid ceremony type');
-        if (!origins.includes(clientData.origin)) throw new GatelyAuthError('ORIGIN_NOT_ALLOWED');
-
-        // Store the credential
         await db.create({
-          model: 'passkey' as any,
+          model: 'passkey',
           data: {
             id: generateId(),
             userId: session.user.id,
-            credentialId,
-            publicKey: credResponse.attestationObject, // simplified — production should extract COSE key
-            counter: 0,
-            deviceType: 'platform',
-            backedUp: false,
-            transports: JSON.stringify([]),
+            credentialId: credential.id,
+            publicKey: KEY_PREFIX + isoBase64URL.fromBuffer(credential.publicKey),
+            counter: credential.counter,
+            deviceType: credentialDeviceType,
+            backedUp: credentialBackedUp,
+            transports: JSON.stringify(credential.transports ?? []),
             createdAt: new Date(),
           },
         });
 
-
         return Response.json({ verified: true });
       },
 
-      // ── GET authentication challenge ───────────────────────────────────────
+      // ── Authentication options ─────────────────────────────────────────────
       '/passkeys/authenticate/options': async ({ request, atomic }) => {
         if (request.method !== 'POST') throw new GatelyAuthError('METHOD_NOT_ALLOWED');
 
-        const challenge = generateRandomString(32);
-        const challengeId = generateId();
-        await atomic.put(`passkey:auth:${challengeId}`, challenge, 300);
-
-        return Response.json({
-          challenge,
-          challengeId,
-          rpId: config.rpId,
+        // No allowCredentials: the browser offers any passkey it holds for
+        // this RP (discoverable credentials), so no email is needed.
+        const options = await generateAuthenticationOptions({
+          rpID: config.rpId,
           timeout,
-          userVerification: 'preferred',
+          userVerification: requireUserVerification ? 'required' : 'preferred',
         });
+
+        const challengeId = generateId();
+        await atomic.put(`passkey:auth:${challengeId}`, options.challenge, CHALLENGE_TTL);
+        return Response.json({ ...options, challengeId });
       },
 
-      // ── Verify authentication ──────────────────────────────────────────────
+      // ── Verify authentication and sign in ──────────────────────────────────
       '/passkeys/authenticate/verify': async ({ request, db, atomic, options }) => {
         if (request.method !== 'POST') throw new GatelyAuthError('METHOD_NOT_ALLOWED');
 
-        const body = await request.json() as {
-          id: string;
-          challengeId: string;
-          response: { clientDataJSON: string; authenticatorData: string; signature: string; userHandle?: string };
-          type: string;
-        };
+        const body = await readJSON<AuthenticationResponseJSON & { challengeId?: string }>(request);
+        const { challengeId, ...response } = body;
+        if (!challengeId || typeof response.id !== 'string') {
+          throw new GatelyAuthError('BAD_REQUEST', 'challengeId and a passkey response are required');
+        }
 
-        const { id: credentialId, challengeId, response: credResponse } = body;
+        // One-time challenge: redeemed here whether or not verification passes.
+        const expectedChallenge = await atomic.take(`passkey:auth:${challengeId}`);
+        if (!expectedChallenge) {
+          throw new GatelyAuthError('VERIFICATION_TOKEN_EXPIRED', 'Authentication challenge expired');
+        }
 
-        // Verify challenge exists
-        const challengeKey = `passkey:auth:${challengeId}`;
-        const storedChallenge = await atomic.take(challengeKey);
-        if (!storedChallenge) throw new GatelyAuthError('VERIFICATION_TOKEN_EXPIRED', 'Authentication challenge expired');
-
-        // Decode clientDataJSON
-        const clientData = JSON.parse(atob(credResponse.clientDataJSON)) as {
-          type: string;
-          challenge: string;
-          origin: string;
-        };
-
-        if (clientData.type !== 'webauthn.get') throw new GatelyAuthError('BAD_REQUEST', 'Invalid ceremony type');
-        if (!origins.includes(clientData.origin)) throw new GatelyAuthError('ORIGIN_NOT_ALLOWED');
-
-        // Find credential in D1
-        const cred = await db.findOne<{ userId: string; counter: number; credentialId: string }>({
-          model: 'passkey' as any,
-          where: [{ field: 'credentialId', value: credentialId }],
+        const cred = await db.findOne<StoredPasskey>({
+          model: 'passkey',
+          where: [{ field: 'credentialId', value: response.id }],
         });
+        if (!cred) throw new GatelyAuthError('INVALID_CREDENTIALS', 'Passkey not recognised');
+        if (!cred.publicKey.startsWith(KEY_PREFIX)) {
+          // Saved by the old plugin, which didn't store the public key.
+          throw new GatelyAuthError('INVALID_CREDENTIALS', 'This passkey must be registered again');
+        }
 
-        if (!cred) throw new GatelyAuthError('NOT_FOUND', 'Passkey not registered');
+        let verification;
+        try {
+          verification = await verifyAuthenticationResponse({
+            response,
+            expectedChallenge,
+            expectedOrigin: origins,
+            expectedRPID: config.rpId,
+            requireUserVerification,
+            credential: {
+              id: cred.credentialId,
+              publicKey: isoBase64URL.toBuffer(cred.publicKey.slice(KEY_PREFIX.length)),
+              counter: cred.counter,
+              transports: parseTransports(cred.transports),
+            },
+          });
+        } catch {
+          throw new GatelyAuthError('INVALID_CREDENTIALS', 'Passkey could not be verified');
+        }
+        if (!verification.verified) {
+          throw new GatelyAuthError('INVALID_CREDENTIALS', 'Passkey could not be verified');
+        }
 
-        // Find user
         const user = await db.findOne<User>({
           model: 'user',
           where: [{ field: 'id', value: cred.userId }],
         });
-
         if (!user) throw new GatelyAuthError('USER_NOT_FOUND');
 
-        // Create session
-        const { token } = await createSession(user.id, request, db, options.session);
-
-
-        // Update counter
         await db.update({
-          model: 'passkey' as any,
-          where: [{ field: 'credentialId', value: credentialId }],
-          data: { counter: cred.counter + 1, lastUsedAt: new Date() },
+          model: 'passkey',
+          where: [{ field: 'id', value: cred.id }],
+          data: { counter: verification.authenticationInfo.newCounter, lastUsedAt: new Date() },
         });
 
+        const { token } = await createSession(user.id, request, db, options.session);
+
         const headers = new Headers({ 'Content-Type': 'application/json' });
+        await setSessionCookie(headers, token, options.secret, {
+          ...(options.cookies ?? {}),
+          ...(options.session?.expiresIn !== undefined ? { expiresIn: options.session.expiresIn } : {}),
+        });
         headers.set('Set-Auth-Token', token);
 
         return new Response(JSON.stringify({ verified: true, user }), { status: 200, headers });

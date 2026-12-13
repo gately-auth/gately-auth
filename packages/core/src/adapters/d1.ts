@@ -13,6 +13,7 @@ const TABLE_NAMES: Record<ModelName, string> = {
   session: "ga_sessions",
   account: "ga_accounts",
   verification: "ga_verifications",
+  passkey: "ga_passkeys",
 };
 
 // ── camelCase ↔ snake_case ────────────────────────────────────────────────────
