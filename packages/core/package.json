@@ -16,6 +16,10 @@
       "import": "./dist/adapters/index.js",
       "types": "./dist/adapters/index.d.ts"
     },
+    "./durable-objects": {
+      "import": "./dist/durable-objects/index.js",
+      "types": "./dist/durable-objects/index.d.ts"
+    },
     "./crypto": {
       "import": "./dist/crypto/index.js",
       "types": "./dist/crypto/index.d.ts"
@@ -23,18 +27,24 @@
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
-  "files": ["dist"],
+  "files": [
+    "dist",
+    "migrations"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "dev": "tsc -p tsconfig.json --watch",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p src/__tests__"
   },
   "peerDependencies": {
     "@cloudflare/workers-types": ">=4.0.0"
   },
   "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.19.1",
     "@cloudflare/workers-types": "^4.20241224.0",
-    "typescript": "^5.5.0"
+    "typescript": "^5.5.0",
+    "vitest": "^4.1.12",
+    "wrangler": "^4.59.2"
   },
   "keywords": [
     "cloudflare",

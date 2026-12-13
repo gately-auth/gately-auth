@@ -6,6 +6,7 @@ import { describe, it, expect } from "vitest";
 import {
   hashPassword,
   verifyPassword,
+  DEFAULT_PBKDF2_ITERATIONS,
   generateToken,
   generateOTP,
   generateId,
@@ -21,6 +22,29 @@ import {
 } from "../crypto/index.js";
 
 describe("hashPassword / verifyPassword", () => {
+  it("uses 100000 iterations by default", async () => {
+    expect(DEFAULT_PBKDF2_ITERATIONS).toBe(100_000);
+    const hash = await hashPassword("supersecret123");
+    expect(hash).toMatch(/^pbkdf2:sha512:100000:/);
+  });
+
+  it("honours a configured iteration count", async () => {
+    const hash = await hashPassword("supersecret123", 20_000);
+    expect(hash).toMatch(/^pbkdf2:sha512:20000:/);
+    expect(await verifyPassword("supersecret123", hash)).toBe(true);
+  });
+
+  it("still verifies hashes made with the old 210000 default", async () => {
+    const legacy = await hashPassword("supersecret123", 210_000);
+    expect(await verifyPassword("supersecret123", legacy)).toBe(true);
+    expect(await verifyPassword("wrong", legacy)).toBe(false);
+  });
+
+  it("rejects unsafe iteration counts", async () => {
+    await expect(hashPassword("pw", 1000)).rejects.toThrow(RangeError);
+    await expect(hashPassword("pw", 50_000.5)).rejects.toThrow(RangeError);
+  });
+
   it("hashes a password and verifies it", async () => {
     const hash = await hashPassword("supersecret123");
     expect(hash).toMatch(/^pbkdf2:sha512:/);

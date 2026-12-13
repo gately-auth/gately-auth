@@ -163,6 +163,35 @@ export interface KVStore {
   delete(key: string): Promise<void>;
 }
 
+// ── Atomic store interface ────────────────────────────────────────────────────
+//
+// Strongly consistent storage for anything security-sensitive: one-time
+// tokens, attempt counters and rate limits. KV is eventually consistent and
+// has no atomic read-modify-write, so it must not be used for these.
+//
+// Implementations: D1 (default, see createD1AtomicStore) and Durable Objects
+// (see @gately/auth-core/durable-objects).
+
+export interface AtomicStore {
+  /** Store a value, replacing any existing one, for `ttl` seconds. */
+  put(key: string, value: string, ttl: number): Promise<void>;
+  /** Read a value without consuming it. */
+  get(key: string): Promise<string | null>;
+  /**
+   * Read and delete a value in one atomic step. Of several concurrent calls
+   * for the same key, at most one receives the value.
+   */
+  take(key: string): Promise<string | null>;
+  /**
+   * Atomically add one to a counter and return the new count. A counter that
+   * doesn't exist or has expired starts at 1 and lives for `ttl` seconds;
+   * later increments keep the original expiry (a fixed window).
+   */
+  increment(key: string, ttl: number): Promise<{ count: number; expiresAt: number }>;
+  /** Delete a value or counter. */
+  delete(key: string): Promise<void>;
+}
+
 // ── Plugin system ─────────────────────────────────────────────────────────────
 
 export interface GatelyAuthPlugin {
@@ -210,6 +239,8 @@ export interface AuthEndpointContext {
   url: URL;
   db: DatabaseAdapter;
   kv: KVStore;
+  /** Strongly consistent store for one-time tokens and counters */
+  atomic: AtomicStore;
   options: GatelyAuthOptions;
   /** Resolved session for the current request, if authenticated */
   session: AuthSession | null;
@@ -279,8 +310,15 @@ export interface GatelyAuthOptions {
   secret: string;
   /** D1 database binding */
   db: DatabaseAdapter;
-  /** KV namespace binding */
+  /** KV namespace binding — used for caching only */
   kv: KVStore;
+  /**
+   * Strongly consistent store for one-time tokens, attempt limits and rate
+   * limits. Defaults to D1 when `db` comes from createD1Adapter (run the
+   * 0002 migration). Pass createDurableObjectAtomicStore(...) from
+   * "@gately/auth-core/durable-objects" for high-traffic apps.
+   */
+  atomic?: AtomicStore;
   /** Email provider for transactional email */
   emailProvider?: EmailProvider;
   /** Trusted origins for CSRF protection */
@@ -322,6 +360,17 @@ export interface GatelyAuthOptions {
   rateLimit?: RateLimitConfig;
   /** Additional fields on the user table */
   additionalUserFields?: Record<string, FieldDefinition>;
+  /** Password hashing configuration */
+  passwordHashing?: {
+    /**
+     * PBKDF2-SHA512 iterations for new hashes (default: 100000). Each
+     * sign-up and sign-in spends this CPU time, so higher counts can exceed
+     * Workers CPU limits, and deployed Workers have been reported to reject
+     * counts above 100000. Existing hashes record their own count and keep
+     * verifying after this changes.
+     */
+    iterations?: number;
+  };
   /** Logger configuration */
   logger?: {
     disabled?: boolean;
@@ -346,6 +395,7 @@ export interface GatelyAuthContext {
   options: GatelyAuthOptions;
   db: DatabaseAdapter;
   kv: KVStore;
+  atomic: AtomicStore;
   secret: string;
   baseURL: string;
   basePath: string;

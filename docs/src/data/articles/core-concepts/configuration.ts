@@ -105,7 +105,7 @@ const auth = gatelyAuth({
     paramField('domain', 'string', false, 'Domain for cross-subdomain cookies.'),
 
     h2('rateLimit'),
-    p('Built-in rate limiting uses KV to count requests per path per IP. Enabled by default.'),
+    p('Built-in rate limiting counts requests per path per IP with atomic counters in D1 (or Durable Objects, if you configure `atomic`), so parallel requests can\'t slip past the limit. Enabled by default.'),
     codeBlock(`rateLimit: {
   enabled: true,
   customRules: {

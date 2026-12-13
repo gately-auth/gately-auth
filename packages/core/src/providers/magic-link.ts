@@ -8,9 +8,9 @@ import { GatelyAuthError } from "../error.js";
 import { isValidEmail } from "../utils.js";
 import { createSession } from "../session.js";
 import { KV_KEYS } from "../adapters/kv.js";
+import { resolveAtomicStore } from "../adapters/atomic.js";
 
 const MAGIC_LINK_TTL = 60 * 15; // 15 minutes
-const MAGIC_LINK_MAX_ATTEMPTS = 5;
 
 export interface MagicLinkConfig {
   /** Called to send the magic link email */
@@ -32,7 +32,6 @@ interface MagicLinkPayload {
   email: string;
   userId: string | null; // null = new user
   createdAt: number;
-  attempts: number;
 }
 
 // ── Send magic link ───────────────────────────────────────────────────────────
@@ -43,7 +42,8 @@ export async function sendMagicLink(
   config: MagicLinkConfig,
   options: GatelyAuthOptions
 ): Promise<void> {
-  const { db, kv } = options;
+  const { db } = options;
+  const atomic = resolveAtomicStore(options);
 
   const normalised = email.toLowerCase().trim();
   if (!isValidEmail(normalised)) {
@@ -68,10 +68,9 @@ export async function sendMagicLink(
     email: normalised,
     userId: user?.id ?? null,
     createdAt: Date.now(),
-    attempts: 0,
   };
 
-  await kv.set(KV_KEYS.magicLink(token), JSON.stringify(payload), { ttl });
+  await atomic.put(KV_KEYS.magicLink(token), JSON.stringify(payload), ttl);
 
   const basePath = options.basePath ?? "/auth";
   const baseURL = options.baseURL ?? "";
@@ -95,9 +94,12 @@ export async function verifyMagicLink(
   config: MagicLinkConfig,
   options: GatelyAuthOptions
 ): Promise<{ user: User; sessionToken: string; callbackURL?: string }> {
-  const { db, kv } = options;
+  const { db } = options;
+  const atomic = resolveAtomicStore(options);
 
-  const raw = await kv.get(KV_KEYS.magicLink(token));
+  // Read and delete in one atomic step: a link can only be redeemed once,
+  // even if it's clicked twice at the same moment.
+  const raw = await atomic.take(KV_KEYS.magicLink(token));
   if (!raw) throw new GatelyAuthError("MAGIC_LINK_INVALID");
 
   let payload: MagicLinkPayload;
@@ -110,18 +112,8 @@ export async function verifyMagicLink(
   // Check expiry
   const ttl = (config.expiresIn ?? MAGIC_LINK_TTL) * 1000;
   if (Date.now() - payload.createdAt > ttl) {
-    await kv.delete(KV_KEYS.magicLink(token));
     throw new GatelyAuthError("MAGIC_LINK_EXPIRED");
   }
-
-  // Increment attempt counter (guard against replay)
-  if (payload.attempts >= MAGIC_LINK_MAX_ATTEMPTS) {
-    await kv.delete(KV_KEYS.magicLink(token));
-    throw new GatelyAuthError("OTP_MAX_ATTEMPTS");
-  }
-
-  // Consume token immediately (one-time use)
-  await kv.delete(KV_KEYS.magicLink(token));
 
   // Find or create user
   let user: User;

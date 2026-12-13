@@ -17,6 +17,7 @@ import {
 import { GatelyAuthError } from "../error.js";
 import { isValidEmail } from "../utils.js";
 import { createSession } from "../session.js";
+import { resolveAtomicStore } from "../adapters/atomic.js";
 import { KV_KEYS } from "../adapters/kv.js";
 
 // ── Sign Up ───────────────────────────────────────────────────────────────────
@@ -35,7 +36,7 @@ export async function signUpEmail(
   request: Request,
   options: GatelyAuthOptions
 ): Promise<{ user: User; session: Session | null; token: string | null }> {
-  const { db, kv, emailAndPassword: epConfig = {}, emailVerification: evConfig = {} } = options;
+  const { db, emailAndPassword: epConfig = {}, emailVerification: evConfig = {} } = options;
 
   if (epConfig.enabled === false) {
     throw new GatelyAuthError("BAD_REQUEST", "Email/password sign-up is not enabled");
@@ -88,7 +89,7 @@ export async function signUpEmail(
   });
 
   // Create credential account
-  const hashed = await hashPassword(password);
+  const hashed = await hashPassword(password, options.passwordHashing?.iterations);
   await db.create<Account>({
     model: "account",
     data: {
@@ -111,7 +112,7 @@ export async function signUpEmail(
   if (evConfig.sendOnSignUp && evConfig.sendVerificationEmail) {
     const token = generateToken(32);
     const ttl = evConfig.expiresIn ?? 3600;
-    await kv.set(KV_KEYS.emailVerification(token), userId, { ttl });
+    await resolveAtomicStore(options).put(KV_KEYS.emailVerification(token), userId, ttl);
 
     const verifyURL = `${options.baseURL ?? ""}${options.basePath ?? "/auth"}/verify-email?token=${token}`;
     await evConfig.sendVerificationEmail({ user, url: verifyURL, token }).catch(
@@ -200,7 +201,7 @@ export async function requestPasswordReset(
   email: string,
   options: GatelyAuthOptions
 ): Promise<void> {
-  const { db, kv, emailAndPassword: epConfig = {} } = options;
+  const { db, emailAndPassword: epConfig = {} } = options;
 
   if (!epConfig.sendResetPassword) return; // silently skip if not configured
 
@@ -215,7 +216,7 @@ export async function requestPasswordReset(
 
   const token = generateToken(32);
   const ttl = 3600; // 1 hour
-  await kv.set(KV_KEYS.passwordReset(token), user.id, { ttl });
+  await resolveAtomicStore(options).put(KV_KEYS.passwordReset(token), user.id, ttl);
 
   const resetURL = `${options.baseURL ?? ""}${options.basePath ?? "/auth"}/reset-password?token=${token}`;
   await epConfig.sendResetPassword({ user, url: resetURL, token }).catch(
@@ -228,7 +229,7 @@ export async function confirmPasswordReset(
   newPassword: string,
   options: GatelyAuthOptions
 ): Promise<void> {
-  const { db, kv, emailAndPassword: epConfig = {} } = options;
+  const { db, emailAndPassword: epConfig = {} } = options;
 
   const minLen = epConfig.minPasswordLength ?? 8;
   const maxLen = epConfig.maxPasswordLength ?? 128;
@@ -240,10 +241,12 @@ export async function confirmPasswordReset(
     throw new GatelyAuthError("PASSWORD_TOO_LONG");
   }
 
-  const userId = await kv.get(KV_KEYS.passwordReset(token));
+  // Redeem the token atomically (after validating the new password, so a
+  // rejected password doesn't use it up).
+  const userId = await resolveAtomicStore(options).take(KV_KEYS.passwordReset(token));
   if (!userId) throw new GatelyAuthError("INVALID_TOKEN");
 
-  const hashed = await hashPassword(newPassword);
+  const hashed = await hashPassword(newPassword, options.passwordHashing?.iterations);
 
   const account = await db.findOne<Account>({
     model: "account",
@@ -274,9 +277,6 @@ export async function confirmPasswordReset(
       data: { password: hashed, updatedAt: new Date() },
     });
   }
-
-  // Consume the token
-  await kv.delete(KV_KEYS.passwordReset(token));
 }
 
 // ── Email verification ────────────────────────────────────────────────────────
@@ -286,9 +286,9 @@ export async function verifyEmail(
   request: Request,
   options: GatelyAuthOptions
 ): Promise<AuthSession | null> {
-  const { db, kv, emailVerification: evConfig = {} } = options;
+  const { db, emailVerification: evConfig = {} } = options;
 
-  const userId = await kv.get(KV_KEYS.emailVerification(token));
+  const userId = await resolveAtomicStore(options).take(KV_KEYS.emailVerification(token));
   if (!userId) throw new GatelyAuthError("VERIFICATION_TOKEN_INVALID");
 
   const user = await db.findOne<User>({
@@ -304,8 +304,6 @@ export async function verifyEmail(
     where: [{ field: "id", value: userId }],
     data: { emailVerified: true, updatedAt: new Date() },
   });
-
-  await kv.delete(KV_KEYS.emailVerification(token));
 
   if (evConfig.autoSignInAfterVerification) {
     const { session, token: sessionToken } = await createSession(

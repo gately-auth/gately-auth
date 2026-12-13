@@ -21,6 +21,7 @@ export type {
   GatelyAuthBindings,
   DatabaseAdapter,
   KVStore,
+  AtomicStore,
   EmailProvider,
   SendEmailOptions,
   SocialProviderConfig,
@@ -39,6 +40,13 @@ export type { ErrorCode } from "./error.js";
 
 // Adapters (re-exported for convenience)
 export { createD1Adapter } from "./adapters/d1.js";
+export type { D1DatabaseAdapter } from "./adapters/d1.js";
+export {
+  createD1AtomicStore,
+  createInMemoryAtomicStore,
+  createKVAtomicStoreUnsafe,
+  purgeExpiredD1Atomic,
+} from "./adapters/atomic.js";
 export {
   createKVStore,
   createInMemoryKVStore,
@@ -54,6 +62,7 @@ export {
   generateRandomString,
   hashPassword,
   verifyPassword,
+  DEFAULT_PBKDF2_ITERATIONS,
   signJWT,
   verifyJWT,
   encrypt,
