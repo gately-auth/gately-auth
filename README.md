@@ -285,6 +285,10 @@ gately-auth creates these tables, prefixed with `ga_` to avoid conflicts with yo
 | `ga_atomic` | One-time tokens (magic links, OTPs, password resets, OAuth state), attempt counters and rate limits |
 | `ga_passkeys` | Passkey public keys (only used by the passkeys plugin) |
 
+The **admin** and **username** plugins add columns to `ga_users`
+(`account_disabled`, `username`). Pass them to `generate --plugins` so their
+migrations are written alongside the core ones.
+
 ### Why one-time tokens aren't in KV
 
 KV is eventually consistent (a write can take up to about 60 seconds to reach
@@ -334,8 +338,8 @@ before the upgrade stop working, so users need to request new ones.
 # Scaffold a new auth Worker
 npx @gately/auth-cli init
 
-# Generate migration SQL from your config
-npx @gately/auth-cli generate
+# Generate migration SQL (add the plugins that need tables or columns)
+npx @gately/auth-cli generate --plugins admin,username
 
 # Apply migrations
 npx @gately/auth-cli migrate --local   # local wrangler dev

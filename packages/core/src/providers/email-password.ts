@@ -6,6 +6,7 @@ import type {
   User,
   Account,
   GatelyAuthOptions,
+  FieldDefinition,
   AuthSession,
 } from "../types/index.js";
 import {
@@ -19,6 +20,25 @@ import { isValidEmail } from "../utils.js";
 import { createSession } from "../session.js";
 import { resolveAtomicStore } from "../adapters/atomic.js";
 import { KV_KEYS } from "../adapters/kv.js";
+
+// ── User fields from plugins and config ───────────────────────────────────────
+
+/** Fields a user may set at sign-up: plugin user fields and
+ *  additionalUserFields marked `input: true` (e.g. `username`). */
+function pickInputFields(
+  input: Record<string, unknown>,
+  options: GatelyAuthOptions
+): Record<string, unknown> {
+  const fields: Record<string, FieldDefinition> = { ...(options.additionalUserFields ?? {}) };
+  for (const plugin of options.plugins ?? []) {
+    Object.assign(fields, plugin.schema?.user?.fields ?? {});
+  }
+  const picked: Record<string, unknown> = {};
+  for (const [name, def] of Object.entries(fields)) {
+    if (def.input === true && input[name] !== undefined) picked[name] = input[name];
+  }
+  return picked;
+}
 
 // ── Sign Up ───────────────────────────────────────────────────────────────────
 
@@ -83,6 +103,7 @@ export async function signUpEmail(
       name: input.name ?? null,
       image: input.image ?? null,
       emailVerified: false,
+      ...pickInputFields(input, options),
       createdAt: now,
       updatedAt: now,
     },

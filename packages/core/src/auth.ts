@@ -7,6 +7,7 @@
 import type {
   GatelyAuthOptions,
   GatelyAuthContext,
+  HookContext,
   AuthSession,
   User,
   Session,
@@ -124,9 +125,137 @@ export function gatelyAuth(userOptions: GatelyAuthOptions) {
     });
   }
 
-  // ── Route handler ───────────────────────────────────────────────────────────
+  // ── Plugin routing ──────────────────────────────────────────────────────────
+  // Patterns may contain `:param` segments (e.g. "/admin/users/:id/ban").
+  // Exact matches win over prefix matches, so "/admin/users/:id/ban" isn't
+  // swallowed by "/admin/users".
+
+  const pluginEndpoints = (options.plugins ?? []).flatMap((plugin) =>
+    Object.entries(plugin.endpoints ?? {}).map(([pattern, run]) => ({
+      segments: pattern.split("/"),
+      pattern,
+      run,
+    }))
+  );
+
+  function findPluginEndpoint(path: string) {
+    const parts = path.split("/");
+    const exact = pluginEndpoints.find(
+      (e) =>
+        e.segments.length === parts.length &&
+        e.segments.every((seg, i) => (seg.startsWith(":") ? parts[i] !== "" : seg === parts[i]))
+    );
+    if (exact) return exact.run;
+    // Legacy behaviour: a static pattern also handles its sub-paths.
+    return pluginEndpoints.find((e) => !e.pattern.includes(":") && path.startsWith(`${e.pattern}/`))?.run;
+  }
+
+  // ── Plugin hooks ────────────────────────────────────────────────────────────
+  // before: run ahead of the route with the parsed JSON request body; a hook
+  //   can reject the request by throwing, or change the body the route sees.
+  // after: run once the response is ready, with the parsed JSON response body;
+  //   errors are logged, never returned to the client.
+
+  const beforeHooks = (options.plugins ?? []).flatMap((p) => p.hooks?.before ?? []);
+  const afterHooks = (options.plugins ?? []).flatMap((p) => p.hooks?.after ?? []);
+
+  /** Request bodies already parsed (and possibly changed) by before hooks. */
+  const hookBodies = new WeakMap<Request, Record<string, unknown>>();
+
+  async function readBody<T = Record<string, unknown>>(request: Request): Promise<T> {
+    const fromHooks = hookBodies.get(request);
+    if (fromHooks) return fromHooks as T;
+    return parseJsonBody<T>(request);
+  }
+
+  function hookContext(
+    request: Request,
+    url: URL,
+    path: string,
+    method: string,
+    body: Record<string, unknown> | null
+  ): HookContext {
+    return {
+      request,
+      url,
+      db: options.db,
+      kv: options.kv,
+      atomic,
+      options,
+      session: null,
+      path,
+      method,
+      body,
+    };
+  }
 
   async function handler(request: Request): Promise<Response> {
+    const method = request.method.toUpperCase();
+    if (method === "OPTIONS" || (beforeHooks.length === 0 && afterHooks.length === 0)) {
+      return dispatch(request);
+    }
+
+    const url = new URL(request.url);
+    let path = url.pathname;
+    if (path.startsWith(basePath)) path = path.slice(basePath.length) || "/";
+
+    if (beforeHooks.length > 0) {
+      let body: Record<string, unknown> | null = null;
+      if (method !== "GET" && method !== "HEAD") {
+        try {
+          const parsed: unknown = await request.clone().json();
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            body = parsed as Record<string, unknown>;
+          }
+        } catch {
+          body = null; // the route reports invalid JSON itself
+        }
+      }
+
+      let ctx = hookContext(request, url, path, method, body);
+      try {
+        for (const hook of beforeHooks) {
+          if (!hook.matcher(ctx)) continue;
+          const result = await hook.handler(ctx);
+          if (result?.context) ctx = result.context;
+        }
+      } catch (err) {
+        logger.warn("Request rejected by plugin hook:", err);
+        const cors = getCORSHeaders(request.headers.get("Origin"), trustedOrigins, baseURL || url.origin);
+        return runAfterHooks(request, url, path, method, toErrorResponse(err, cors));
+      }
+      if (ctx.body) hookBodies.set(request, ctx.body);
+    }
+
+    return runAfterHooks(request, url, path, method, await dispatch(request));
+  }
+
+  async function runAfterHooks(
+    request: Request,
+    url: URL,
+    path: string,
+    method: string,
+    response: Response
+  ): Promise<Response> {
+    if (afterHooks.length === 0) return response;
+    let body: Record<string, unknown> | null = null;
+    if (response.headers.get("Content-Type")?.includes("application/json")) {
+      body = (await response.clone().json().catch(() => null)) as Record<string, unknown> | null;
+    }
+    const ctx = hookContext(request, url, path, method, body);
+    for (const hook of afterHooks) {
+      try {
+        if (hook.matcher(ctx)) await hook.handler(ctx);
+      } catch (err) {
+        logger.error("Plugin after-hook failed:", err);
+      }
+    }
+    return response;
+  }
+
+  // ── Route handler ───────────────────────────────────────────────────────────
+
+  async function dispatch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const origin = request.headers.get("Origin");
     const cors = getCORSHeaders(origin, trustedOrigins, baseURL || url.origin);
@@ -170,7 +299,7 @@ export function gatelyAuth(userOptions: GatelyAuthOptions) {
       // ── POST /sign-up/email ───────────────────────────────────────────────
       if (path === "/sign-up/email" && method === "POST") {
         await applyRateLimit(request, "/sign-up/email");
-        const body = await parseJsonBody(request);
+        const body = await readBody(request);
         const result = await signUpEmail(
           body as Parameters<typeof signUpEmail>[0],
           request,
@@ -187,7 +316,7 @@ export function gatelyAuth(userOptions: GatelyAuthOptions) {
       // ── POST /sign-in/email ───────────────────────────────────────────────
       if (path === "/sign-in/email" && method === "POST") {
         await applyRateLimit(request, "/sign-in/email");
-        const body = await parseJsonBody(request);
+        const body = await readBody(request);
         const result = await signInEmail(
           body as unknown as Parameters<typeof signInEmail>[0],
           request,
@@ -216,14 +345,14 @@ export function gatelyAuth(userOptions: GatelyAuthOptions) {
       // ── POST /password/reset (request reset) ─────────────────────────────
       if (path === "/password/reset" && method === "POST") {
         await applyRateLimit(request, "/password/reset");
-        const body = await parseJsonBody<{ email: string }>(request);
+        const body = await readBody<{ email: string }>(request);
         await requestPasswordReset(body.email, options);
         return jsonResponse({ success: true }, { headers: cors });
       }
 
       // ── POST /password/reset/confirm ──────────────────────────────────────
       if (path === "/password/reset/confirm" && method === "POST") {
-        const body = await parseJsonBody<{ token: string; newPassword: string }>(request);
+        const body = await readBody<{ token: string; newPassword: string }>(request);
         await confirmPasswordReset(body.token, body.newPassword, options);
         return jsonResponse({ success: true }, { headers: cors });
       }
@@ -248,7 +377,7 @@ export function gatelyAuth(userOptions: GatelyAuthOptions) {
       // ── POST /magic-link/send ─────────────────────────────────────────────
       if (path === "/magic-link/send" && method === "POST") {
         await applyRateLimit(request, "/magic-link/send");
-        const body = await parseJsonBody<{
+        const body = await readBody<{
           email: string;
           callbackURL?: string;
         }>(request);
@@ -297,7 +426,7 @@ export function gatelyAuth(userOptions: GatelyAuthOptions) {
       // ── POST /otp/send ────────────────────────────────────────────────────
       if (path === "/otp/send" && method === "POST") {
         await applyRateLimit(request, "/otp/send");
-        const body = await parseJsonBody<{ email: string; type?: OTPType }>(request);
+        const body = await readBody<{ email: string; type?: OTPType }>(request);
 
         const otpPlugin = options.plugins?.find((p) => p.id === "email-otp") as
           | (GatelyAuthPlugin & { config: EmailOTPConfig })
@@ -316,7 +445,7 @@ export function gatelyAuth(userOptions: GatelyAuthOptions) {
 
       // ── POST /otp/verify ──────────────────────────────────────────────────
       if (path === "/otp/verify" && method === "POST") {
-        const body = await parseJsonBody<{
+        const body = await readBody<{
           email: string;
           code: string;
           type?: OTPType;
@@ -399,35 +528,31 @@ export function gatelyAuth(userOptions: GatelyAuthOptions) {
       if (path === "/sessions" && method === "DELETE") {
         const token = await extractSessionToken(request, options.secret, cookieConfig);
         const authSession = await requireSession(token, options.db, options.kv, options.session);
-        await revokeAllUserSessions(authSession.user.id, options.db);
+        await revokeAllUserSessions(authSession.user.id, options.db, options.kv);
         const resHeaders = new Headers({ "Content-Type": "application/json", ...cors });
         clearSessionCookie(resHeaders, cookieConfig);
         return new Response(JSON.stringify({ success: true }), { status: 200, headers: resHeaders });
       }
 
       // ── Plugin endpoints ──────────────────────────────────────────────────
-      for (const plugin of options.plugins ?? []) {
-        if (!plugin.endpoints) continue;
-        for (const [endpointPath, endpointHandler] of Object.entries(plugin.endpoints)) {
-          if (path === endpointPath || path.startsWith(`${endpointPath}/`)) {
-            const token = await extractSessionToken(request, options.secret, cookieConfig).catch(() => null);
-            const session = token
-              ? await getSessionByToken(token, options.db, options.kv, options.session)
-              : null;
+      const endpointHandler = findPluginEndpoint(path);
+      if (endpointHandler) {
+        const token = await extractSessionToken(request, options.secret, cookieConfig).catch(() => null);
+        const session = token
+          ? await getSessionByToken(token, options.db, options.kv, options.session)
+          : null;
 
-            // `return await` so plugin errors reach the catch below and become
-            // error responses instead of unhandled rejections.
-            return await endpointHandler({
-              request,
-              url,
-              db: options.db,
-              kv: options.kv,
-              atomic,
-              options,
-              session,
-            });
-          }
-        }
+        // `return await` so plugin errors reach the catch below and become
+        // error responses instead of unhandled rejections.
+        return await endpointHandler({
+          request,
+          url,
+          db: options.db,
+          kv: options.kv,
+          atomic,
+          options,
+          session,
+        });
       }
 
       // ── 404 ───────────────────────────────────────────────────────────────
@@ -465,7 +590,7 @@ export function gatelyAuth(userOptions: GatelyAuthOptions) {
 
     /** Revoke all sessions for a user */
     async revokeAllSessions(userId: string): Promise<void> {
-      return revokeAllUserSessions(userId, options.db);
+      return revokeAllUserSessions(userId, options.db, options.kv);
     },
 
     /** List active sessions for a user */

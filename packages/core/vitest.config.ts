@@ -17,7 +17,11 @@ export default defineConfig({
           AUTH_ATOMIC: { className: "GatelyAtomicStore", useSQLite: true },
         },
         bindings: {
-          TEST_MIGRATIONS: await readD1Migrations(path.join(__dirname, "migrations")),
+          // Core migrations, then every plugin migration
+          TEST_MIGRATIONS: [
+            ...(await readD1Migrations(path.join(__dirname, "migrations"))),
+            ...(await readD1Migrations(path.join(__dirname, "migrations/plugins"))),
+          ],
         },
       },
     })),

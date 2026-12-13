@@ -31,7 +31,7 @@ function rowToObject(row: Record<string, unknown>): Record<string, unknown> {
   for (const [k, v] of Object.entries(row)) {
     const camel = toCamel(k);
     // Convert integer booleans back to boolean
-    if (typeof v === "number" && (k.endsWith("_verified") || k.startsWith("is_") || k.endsWith("_enabled"))) {
+    if (typeof v === "number" && (k.endsWith("_verified") || k.startsWith("is_") || k.endsWith("_enabled") || k.endsWith("_disabled") || k === "backed_up")) {
       out[camel] = Boolean(v);
     }
     // Convert integer timestamps to Date
