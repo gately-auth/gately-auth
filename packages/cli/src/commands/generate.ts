@@ -10,7 +10,16 @@ import chalk from "chalk";
 interface GenerateOptions {
   config?: string;
   output?: string;
+  /** Comma-separated plugin names, e.g. "admin,username" */
+  plugins?: string;
 }
+
+/** Plugins that ship a migration, with a fixed file number so re-running
+ *  generate recognises files it already wrote. */
+const PLUGIN_MIGRATIONS: Record<string, string> = {
+  admin: "1001",
+  username: "1002",
+};
 
 interface Migration {
   /** File name written to the user's migrations folder */
@@ -22,7 +31,9 @@ export async function generate(opts: GenerateOptions): Promise<void> {
   const outputDir = resolve(process.cwd(), opts.output ?? "./migrations");
   mkdirSync(outputDir, { recursive: true });
 
-  for (const { file, sql } of getCoreMigrations()) {
+  const migrations = [...getCoreMigrations(), ...getPluginMigrations(opts.plugins)];
+
+  for (const { file, sql } of migrations) {
     const target = join(outputDir, file);
     if (!existsSync(target)) {
       writeFileSync(target, sql);
@@ -44,6 +55,35 @@ function targetName(source: string): string {
   if (!match) return source;
   const rest = match[2] === "initial_schema" ? "initial" : match[2];
   return `${match[1]}_gately_auth_${rest}.sql`;
+}
+
+function getPluginMigrations(list: string | undefined): Migration[] {
+  const names = (list ?? "").split(",").map((n) => n.trim().toLowerCase()).filter(Boolean);
+  if (names.length === 0) return [];
+
+  const dir = findMigrationsDir();
+  return names.map((name) => {
+    const number = PLUGIN_MIGRATIONS[name];
+    if (!number) {
+      throw new Error(
+        `No migration for plugin "${name}". Plugins with migrations: ${Object.keys(PLUGIN_MIGRATIONS).join(", ")}`
+      );
+    }
+    const source = dir ? join(dir, "plugins", `${name}.sql`) : null;
+    if (!source || !existsSync(source)) {
+      throw new Error(`Couldn't find the ${name} plugin migration. Is @gately/auth-core installed?`);
+    }
+    return { file: `${number}_gately_auth_plugin_${name}.sql`, sql: readFileSync(source, "utf-8") };
+  });
+}
+
+function findMigrationsDir(): string | null {
+  const candidates = [
+    // Monorepo: packages/cli/dist/commands → packages/core/migrations
+    fileURLToPath(new URL("../../../core/migrations", import.meta.url)),
+    resolve(process.cwd(), "node_modules/@gately/auth-core/migrations"),
+  ];
+  return candidates.find((dir) => existsSync(dir)) ?? null;
 }
 
 function getCoreMigrations(): Migration[] {

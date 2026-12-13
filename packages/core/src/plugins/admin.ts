@@ -6,6 +6,7 @@
 
 import type { GatelyAuthPlugin, User } from "../types/index.js";
 import { GatelyAuthError } from "../error.js";
+import { revokeAllUserSessions } from "../session.js";
 
 export interface AdminPluginConfig {
   /**
@@ -169,7 +170,7 @@ export function adminPlugin(config: AdminPluginConfig): GatelyAuthPlugin {
       },
 
       // ── POST /auth/admin/users/:id/ban ───────────────────────────────────
-      "/admin/users/:id/ban": async ({ request, url, db }) => {
+      "/admin/users/:id/ban": async ({ request, url, db, kv }) => {
         if (request.method !== "POST") throw new GatelyAuthError("METHOD_NOT_ALLOWED");
         requireAdminKey(request, config.adminSecret);
 
@@ -186,8 +187,8 @@ export function adminPlugin(config: AdminPluginConfig): GatelyAuthPlugin {
 
         if (!user) throw new GatelyAuthError("USER_NOT_FOUND");
 
-        // Revoke all active sessions immediately
-        await db.delete({ model: "session", where: [{ field: "userId", value: userId }] });
+        // Revoke all active sessions immediately, including cached copies
+        await revokeAllUserSessions(userId, db, kv);
 
         return Response.json({ success: true, user });
       },
@@ -213,7 +214,7 @@ export function adminPlugin(config: AdminPluginConfig): GatelyAuthPlugin {
       },
 
       // ── DELETE /auth/admin/users/:id/sessions ─────────────────────────────
-      "/admin/users/:id/sessions": async ({ request, url, db }) => {
+      "/admin/users/:id/sessions": async ({ request, url, db, kv }) => {
         if (request.method !== "DELETE") throw new GatelyAuthError("METHOD_NOT_ALLOWED");
         requireAdminKey(request, config.adminSecret);
 
@@ -222,7 +223,7 @@ export function adminPlugin(config: AdminPluginConfig): GatelyAuthPlugin {
         const userId = segments[idIndex];
         if (!userId) throw new GatelyAuthError("BAD_REQUEST", "User ID required");
 
-        await db.delete({ model: "session", where: [{ field: "userId", value: userId }] });
+        await revokeAllUserSessions(userId, db, kv);
         return Response.json({ success: true });
       },
     },

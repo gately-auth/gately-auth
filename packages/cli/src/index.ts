@@ -46,6 +46,7 @@ program
   .description("Generate D1 migration SQL from your auth config")
   .option("-c, --config <path>", "Path to auth config file", "auth.config.ts")
   .option("-o, --output <path>", "Output directory for migrations", "./migrations")
+  .option("-p, --plugins <names>", "Plugins that need tables or columns, comma-separated (admin, username)")
   .action(async (opts) => {
     try {
       await generate(opts);
