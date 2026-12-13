@@ -415,7 +415,9 @@ export function gatelyAuth(userOptions: GatelyAuthOptions) {
               ? await getSessionByToken(token, options.db, options.kv, options.session)
               : null;
 
-            return endpointHandler({
+            // `return await` so plugin errors reach the catch below and become
+            // error responses instead of unhandled rejections.
+            return await endpointHandler({
               request,
               url,
               db: options.db,
