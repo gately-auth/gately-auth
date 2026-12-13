@@ -1,3 +1,7 @@
+/* eslint-disable react-hooks/rules-of-hooks --
+ * BlockNote mounts each createReactBlockSpec `render` function as a React
+ * component, so calling hooks inside it is safe.
+ */
 /**
  * Viewer-only BlockNote block specs for the helpcenter reader.
  * These mirror the editor specs but render read-only output only — no editing UI.

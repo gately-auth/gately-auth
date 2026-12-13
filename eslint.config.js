@@ -1,6 +1,7 @@
 // @ts-check
 import tseslint from "@typescript-eslint/eslint-plugin";
 import tsParser from "@typescript-eslint/parser";
+import reactHooks from "eslint-plugin-react-hooks";
 
 /** @type {import("eslint").Linter.Config[]} */
 export default [
@@ -11,6 +12,9 @@ export default [
       "**/.wrangler/**",
       "**/build/**",
       "**/*.js",
+      // Tool config files sit outside each package's tsconfig "include"
+      "**/vite.config.ts",
+      "**/vitest.config.ts",
     ],
   },
   {
@@ -24,6 +28,7 @@ export default [
     },
     plugins: {
       "@typescript-eslint": tseslint,
+      "react-hooks": reactHooks,
     },
     rules: {
       // TypeScript
@@ -33,6 +38,9 @@ export default [
         "error",
         { prefer: "type-imports" },
       ],
+      // React
+      "react-hooks/rules-of-hooks": "error",
+      "react-hooks/exhaustive-deps": "warn",
       // General
       "no-console": "off",
       "prefer-const": "error",

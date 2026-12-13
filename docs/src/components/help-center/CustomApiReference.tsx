@@ -133,7 +133,7 @@ export function CustomApiReference({
                 });
                 
                 // Handle both direct properties and $ref schemas
-                let properties = schema.properties || {};
+                const properties = schema.properties || {};
                 const required = schema.required || [];
                 
                 // If schema has a $ref, we'd need to resolve it from components

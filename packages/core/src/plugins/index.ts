@@ -19,8 +19,5 @@ export type { AnalyticsPluginConfig } from "./analytics.js";
 export { passkeysPlugin } from "./passkeys.js";
 export type { PasskeysPluginConfig } from "./passkeys.js";
 
-export { mcpAuthPlugin } from "./mcp-plugin.js";
-export type { MCPPluginConfig } from "./mcp-plugin.js";
-
-export { mcpPlugin } from "@gately/auth-mcp";
-export type { MCPPluginConfig } from "@gately/auth-mcp";
+export { mcpPlugin } from "./mcp-plugin.js";
+export type { MCPPluginConfig, MCPToolName } from "./mcp-plugin.js";
