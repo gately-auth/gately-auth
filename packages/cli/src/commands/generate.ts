@@ -2,8 +2,9 @@
 // gately-auth generate — generate D1 migration SQL
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { writeFileSync, mkdirSync, existsSync, readFileSync } from "node:fs";
+import { writeFileSync, mkdirSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { resolve, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import chalk from "chalk";
 
 interface GenerateOptions {
@@ -11,19 +12,24 @@ interface GenerateOptions {
   output?: string;
 }
 
+interface Migration {
+  /** File name written to the user's migrations folder */
+  file: string;
+  sql: string;
+}
+
 export async function generate(opts: GenerateOptions): Promise<void> {
   const outputDir = resolve(process.cwd(), opts.output ?? "./migrations");
   mkdirSync(outputDir, { recursive: true });
 
-  // Core schema migration (always included)
-  const coreSchema = getCoreSchema();
-  const coreFile = join(outputDir, "0001_gately_auth_initial.sql");
-
-  if (!existsSync(coreFile)) {
-    writeFileSync(coreFile, coreSchema);
-    console.log(chalk.green("✓") + " Created " + chalk.cyan("0001_gately_auth_initial.sql"));
-  } else {
-    console.log(chalk.dim("  Skipped (already exists): 0001_gately_auth_initial.sql"));
+  for (const { file, sql } of getCoreMigrations()) {
+    const target = join(outputDir, file);
+    if (!existsSync(target)) {
+      writeFileSync(target, sql);
+      console.log(chalk.green("✓") + " Created " + chalk.cyan(file));
+    } else {
+      console.log(chalk.dim("  Skipped (already exists): " + file));
+    }
   }
 
   console.log(
@@ -32,20 +38,48 @@ export async function generate(opts: GenerateOptions): Promise<void> {
   );
 }
 
-function getCoreSchema(): string {
-  // Try to read from the published package migrations
+/** "0001_initial_schema.sql" → "0001_gately_auth_initial.sql" (name kept for existing projects) */
+function targetName(source: string): string {
+  const match = /^(\d+)_(.+)\.sql$/.exec(source);
+  if (!match) return source;
+  const rest = match[2] === "initial_schema" ? "initial" : match[2];
+  return `${match[1]}_gately_auth_${rest}.sql`;
+}
+
+function getCoreMigrations(): Migration[] {
   const candidates = [
-    resolve(__dirname, "../../core/migrations/0001_initial_schema.sql"),
-    resolve(process.cwd(), "node_modules/@gately/auth-core/migrations/0001_initial_schema.sql"),
+    // Monorepo: packages/cli/dist/commands → packages/core/migrations
+    fileURLToPath(new URL("../../../core/migrations", import.meta.url)),
+    resolve(process.cwd(), "node_modules/@gately/auth-core/migrations"),
   ];
 
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return readFileSync(candidate, "utf-8");
-    }
+  for (const dir of candidates) {
+    if (!existsSync(dir)) continue;
+    const files = readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
+    if (files.length === 0) continue;
+    return files.map((f) => ({ file: targetName(f), sql: readFileSync(join(dir, f), "utf-8") }));
   }
 
-  // Fallback: inline the schema
+  return [
+    { file: "0001_gately_auth_initial.sql", sql: getCoreSchema() },
+    { file: "0002_gately_auth_atomic_store.sql", sql: ATOMIC_STORE_SCHEMA },
+  ];
+}
+
+const ATOMIC_STORE_SCHEMA = `-- gately-auth atomic store (generated)
+-- One-time tokens, attempt counters and rate limits
+
+CREATE TABLE IF NOT EXISTS ga_atomic (
+  key         TEXT     NOT NULL PRIMARY KEY,
+  value       TEXT,
+  count       INTEGER  NOT NULL DEFAULT 0,
+  expires_at  INTEGER  NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ga_atomic_expires ON ga_atomic (expires_at);
+`;
+
+function getCoreSchema(): string {
+  // Fallback when the package migrations folder can't be found
   return `-- gately-auth core schema (generated)
 -- Run: gately-auth migrate --local
 

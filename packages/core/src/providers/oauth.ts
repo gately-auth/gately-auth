@@ -14,6 +14,7 @@ import {
 } from "../crypto/index.js";
 import { GatelyAuthError } from "../error.js";
 import { createSession } from "../session.js";
+import { resolveAtomicStore } from "../adapters/atomic.js";
 import { KV_KEYS } from "../adapters/kv.js";
 
 export interface OAuthProviderDefinition {
@@ -86,7 +87,7 @@ export async function buildOAuthRedirect(
   callbackURL: string,
   options: GatelyAuthOptions
 ): Promise<{ redirectURL: string }> {
-  const { kv, socialProviders = {} } = options;
+  const { socialProviders = {} } = options;
   const config = socialProviders[providerId] as SocialProviderConfig | undefined;
 
   if (!config) throw new GatelyAuthError("PROVIDER_NOT_CONFIGURED");
@@ -118,9 +119,11 @@ export async function buildOAuthRedirect(
     createdAt: Date.now(),
   };
 
-  await kv.set(KV_KEYS.oauthState(state), JSON.stringify(statePayload), {
-    ttl: 600, // 10 minutes
-  });
+  await resolveAtomicStore(options).put(
+    KV_KEYS.oauthState(state),
+    JSON.stringify(statePayload),
+    600 // 10 minutes
+  );
 
   const scopes = config.scopes ?? def.defaultScopes;
   const authURL = new URL(def.authorizationURL);
@@ -149,7 +152,7 @@ export async function handleOAuthCallback(
   request: Request,
   options: GatelyAuthOptions
 ): Promise<{ user: User; sessionToken: string; isNewUser: boolean }> {
-  const { db, kv, socialProviders = {} } = options;
+  const { db, socialProviders = {} } = options;
   const config = socialProviders[providerId] as SocialProviderConfig | undefined;
   if (!config) throw new GatelyAuthError("PROVIDER_NOT_CONFIGURED");
 
@@ -157,9 +160,9 @@ export async function handleOAuthCallback(
   if (!def) throw new GatelyAuthError("PROVIDER_NOT_CONFIGURED");
 
   // Validate state
-  const rawState = await kv.get(KV_KEYS.oauthState(state));
+  // Redeem the state atomically so a callback can't be replayed.
+  const rawState = await resolveAtomicStore(options).take(KV_KEYS.oauthState(state));
   if (!rawState) throw new GatelyAuthError("INVALID_OAUTH_STATE");
-  await kv.delete(KV_KEYS.oauthState(state));
 
   let statePayload: OAuthState;
   try {

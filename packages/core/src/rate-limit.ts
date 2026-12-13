@@ -1,22 +1,18 @@
 // ─────────────────────────────────────────────────────────────────────────────
-// KV-backed rate limiting
-// Sliding window counter stored in KV — no D1 writes on hot paths
+// Rate limiting — fixed-window counters in the atomic store
+//
+// Each (IP, path, window) gets one counter, incremented atomically, so
+// parallel requests can't slip past the limit the way they could with a KV
+// read-then-write.
 // ─────────────────────────────────────────────────────────────────────────────
 
-import type { RateLimitConfig, KVStore } from "./types/index.js";
+import type { RateLimitConfig, AtomicStore } from "./types/index.js";
 import { GatelyAuthError } from "./error.js";
 import { KV_KEYS } from "./adapters/kv.js";
-import type { KVStoreExtended } from "./adapters/kv.js";
 
-interface RateLimitState {
-  count: number;
-  windowStart: number;
-}
-
-/** Check rate limit — throws RATE_LIMIT_EXCEEDED if over the limit.
- *  Returns headers for Retry-After on the caller to attach. */
+/** Check rate limit — throws RATE_LIMIT_EXCEEDED (with retryAfter) if over the limit. */
 export async function checkRateLimit(
-  kv: KVStore,
+  store: AtomicStore,
   key: string,
   config: RateLimitConfig & { path?: string }
 ): Promise<{ retryAfter?: number }> {
@@ -25,39 +21,19 @@ export async function checkRateLimit(
   const window = getWindowForPath(config);
   const max = getMaxForPath(config);
   const now = Math.floor(Date.now() / 1000);
-  const kvKey = KV_KEYS.rateLimit(key);
+  const bucket = Math.floor(now / window);
 
-  const kvExt = kv as KVStore & KVStoreExtended;
-  const stored = "getJSON" in kvExt
-    ? await kvExt.getJSON<RateLimitState>(kvKey)
-    : null;
+  const { count, expiresAt } = await store.increment(
+    KV_KEYS.rateLimit(`${key}:${window}:${bucket}`),
+    window
+  );
+  const retryAfter = Math.max(1, expiresAt - now);
 
-  let state: RateLimitState;
-
-  if (!stored || now - stored.windowStart >= window) {
-    // New window
-    state = { count: 1, windowStart: now };
-  } else {
-    state = { count: stored.count + 1, windowStart: stored.windowStart };
+  if (count > max) {
+    throw Object.assign(new GatelyAuthError("RATE_LIMIT_EXCEEDED"), { retryAfter });
   }
 
-  const remaining = max - state.count;
-  const windowEnd = state.windowStart + window;
-  const retryAfter = windowEnd - now;
-
-  // Store updated state
-  if ("setJSON" in kvExt) {
-    await kvExt.setJSON(kvKey, state, { ttl: window });
-  }
-
-  if (state.count > max) {
-    throw Object.assign(
-      new GatelyAuthError("RATE_LIMIT_EXCEEDED"),
-      { retryAfter }
-    );
-  }
-
-  return { retryAfter: remaining <= 0 ? retryAfter : undefined } as { retryAfter?: number };
+  return { retryAfter: count >= max ? retryAfter : undefined };
 }
 
 function getWindowForPath(config: RateLimitConfig & { path?: string }): number {

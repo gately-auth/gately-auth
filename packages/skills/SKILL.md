@@ -1,6 +1,6 @@
 # gately-auth
 
-Gately-auth is a **Cloudflare Workers-native** authentication framework. It uses Cloudflare D1 (SQLite) for users and sessions, and Cloudflare KV for magic links, OTPs, and rate limiting. It does not use Node.js APIs.
+Gately-auth is a **Cloudflare Workers-native** authentication framework. It uses Cloudflare D1 (SQLite) for users, sessions, one-time tokens (magic links, OTPs, password resets) and rate limits, and Cloudflare KV only as a session cache. Never store one-time tokens or counters in KV: it is eventually consistent and has no atomic read-and-update. For high-traffic apps, one-time tokens and rate limits can use Durable Objects instead (`atomic: createDurableObjectAtomicStore(env.AUTH_ATOMIC)` from `@gately/auth-core/durable-objects`). It does not use Node.js APIs.
 
 ## Package names
 

@@ -117,8 +117,14 @@ function buildWhere(where: WhereClause): { sql: string; params: unknown[] } {
 
 // ── Adapter factory ───────────────────────────────────────────────────────────
 
-export function createD1Adapter(db: D1Database): DatabaseAdapter {
+export interface D1DatabaseAdapter extends DatabaseAdapter {
+  /** The underlying D1 binding — used to create the default atomic store. */
+  readonly d1: D1Database;
+}
+
+export function createD1Adapter(db: D1Database): D1DatabaseAdapter {
   return {
+    d1: db,
     async findOne({ model, where, select }) {
       const table = TABLE_NAMES[model];
       const { sql: whereSql, params } = buildWhere(where);

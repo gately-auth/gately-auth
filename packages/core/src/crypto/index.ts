@@ -47,12 +47,21 @@ export async function hashToken(token: string): Promise<string> {
 }
 
 // ── Password hashing (PBKDF2-SHA512) ─────────────────────────────────────────
-// CF Workers does not expose scrypt — PBKDF2 at 210k iterations is OWASP-recommended
+// Workers' WebCrypto has no scrypt or Argon2, so PBKDF2 is the option. The
+// default stays at 100k: each hash costs CPU time on every sign-in, and
+// deployed Workers have been reported to reject counts above 100000. The
+// count is stored in each hash, so it can change without breaking old ones.
 
-const PBKDF2_ITERATIONS = 210_000;
+export const DEFAULT_PBKDF2_ITERATIONS = 100_000;
 const PBKDF2_KEY_LENGTH = 64;
 
-export async function hashPassword(password: string): Promise<string> {
+export async function hashPassword(
+  password: string,
+  iterations: number = DEFAULT_PBKDF2_ITERATIONS
+): Promise<string> {
+  if (!Number.isInteger(iterations) || iterations < 10_000) {
+    throw new RangeError("gately-auth: PBKDF2 iterations must be an integer of at least 10000");
+  }
   const salt = new Uint8Array(16);
   crypto.getRandomValues(salt);
 
@@ -65,13 +74,13 @@ export async function hashPassword(password: string): Promise<string> {
   );
 
   const derivedBits = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", salt, iterations: PBKDF2_ITERATIONS, hash: "SHA-512" },
+    { name: "PBKDF2", salt, iterations, hash: "SHA-512" },
     keyMaterial,
     PBKDF2_KEY_LENGTH * 8
   );
 
   const hash = new Uint8Array(derivedBits);
-  return `pbkdf2:sha512:${PBKDF2_ITERATIONS}:${hexEncode(salt)}:${hexEncode(hash)}`;
+  return `pbkdf2:sha512:${iterations}:${hexEncode(salt)}:${hexEncode(hash)}`;
 }
 
 export async function verifyPassword(password: string, stored: string): Promise<boolean> {

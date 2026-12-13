@@ -48,7 +48,7 @@ export const installationArticle = {
     p('Wrangler will print the database ID. Copy it — you need it in wrangler.toml.'),
 
     h2('Create a KV namespace'),
-    p('KV is used for magic links, OTPs, rate-limit counters, and optional session caching.'),
+    p('KV is used for session caching. Magic links, OTPs and rate-limit counters live in D1 (the ga_atomic table), because KV is eventually consistent and can\'t update a value atomically.'),
     codeBlock('npx wrangler kv namespace create AUTH_KV', 'bash'),
 
     h2('Configure wrangler.toml'),

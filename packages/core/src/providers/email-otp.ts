@@ -7,8 +7,8 @@ import { generateOTP, generateId } from "../crypto/index.js";
 import { GatelyAuthError } from "../error.js";
 import { isValidEmail } from "../utils.js";
 import { createSession } from "../session.js";
+import { resolveAtomicStore } from "../adapters/atomic.js";
 import { KV_KEYS } from "../adapters/kv.js";
-import type { KVStoreExtended } from "../adapters/kv.js";
 
 const OTP_TTL = 60 * 10;         // 10 minutes
 const MAX_ATTEMPTS = 5;
@@ -48,7 +48,7 @@ export async function sendEmailOTP(
   config: EmailOTPConfig,
   options: GatelyAuthOptions
 ): Promise<void> {
-  const { db, kv } = options;
+  const { db } = options;
   const normalised = email.toLowerCase().trim();
 
   if (!isValidEmail(normalised)) throw new GatelyAuthError("INVALID_EMAIL");
@@ -72,13 +72,10 @@ export async function sendEmailOTP(
     createdAt: Date.now(),
   };
 
-  await kv.set(KV_KEYS.otp(normalised, type), JSON.stringify(payload), { ttl });
-
-  // Reset attempt counter on new OTP
-  const kvExt = kv as KVStoreExtended;
-  if ("delete" in kvExt) {
-    await kv.delete(KV_KEYS.otpAttempts(normalised, type));
-  }
+  const atomic = resolveAtomicStore(options);
+  await atomic.put(KV_KEYS.otp(normalised, type), JSON.stringify(payload), ttl);
+  // A new code gets a fresh attempt allowance.
+  await atomic.delete(KV_KEYS.otpAttempts(normalised, type));
 
   await config.sendOTP({ email: normalised, otp, type, user: user ?? null });
 }
@@ -93,31 +90,24 @@ export async function verifyEmailOTP(
   config: EmailOTPConfig,
   options: GatelyAuthOptions
 ): Promise<{ user: User; sessionToken: string }> {
-  const { db, kv } = options;
+  const { db } = options;
   const normalised = email.toLowerCase().trim();
   const maxAttempts = config.allowedAttempts ?? MAX_ATTEMPTS;
 
-  // Check attempt count
+  const atomic = resolveAtomicStore(options);
+  const otpKey = KV_KEYS.otp(normalised, type);
   const attemptsKey = KV_KEYS.otpAttempts(normalised, type);
-  const kvExt = kv as KVStoreExtended;
-  let attempts = 0;
+  const ttl = config.expiresIn ?? OTP_TTL;
 
-  if ("getJSON" in kvExt) {
-    attempts = (await kvExt.getJSON<number>(attemptsKey)) ?? 0;
-  } else {
-    const raw = await kv.get(attemptsKey);
-    attempts = raw ? parseInt(raw, 10) : 0;
-  }
-
-  if (attempts >= maxAttempts) {
-    // Clean up expired OTP and attempts
-    await kv.delete(KV_KEYS.otp(normalised, type));
-    await kv.delete(attemptsKey);
+  // Claim an attempt before looking at the code. The increment is atomic, so
+  // guesses sent in parallel each use up one of the allowed attempts.
+  const { count } = await atomic.increment(attemptsKey, ttl);
+  if (count > maxAttempts) {
+    await atomic.delete(otpKey);
     throw new GatelyAuthError("OTP_MAX_ATTEMPTS");
   }
 
-  // Get stored OTP
-  const raw = await kv.get(KV_KEYS.otp(normalised, type));
+  const raw = await atomic.get(otpKey);
   if (!raw) throw new GatelyAuthError("OTP_INVALID");
 
   let payload: OTPPayload;
@@ -127,27 +117,22 @@ export async function verifyEmailOTP(
     throw new GatelyAuthError("OTP_INVALID");
   }
 
-  // Check expiry
-  const ttl = (config.expiresIn ?? OTP_TTL) * 1000;
-  if (Date.now() - payload.createdAt > ttl) {
-    await kv.delete(KV_KEYS.otp(normalised, type));
-    await kv.delete(attemptsKey);
+  if (Date.now() - payload.createdAt > ttl * 1000) {
+    await atomic.delete(otpKey);
+    await atomic.delete(attemptsKey);
     throw new GatelyAuthError("OTP_EXPIRED");
   }
 
   // Verify code (constant-time comparison)
   if (!timingSafeEqual(payload.otp, code.trim())) {
-    // Increment attempts
-    const newAttempts = attempts + 1;
-    await kv.set(attemptsKey, String(newAttempts), {
-      ttl: config.expiresIn ?? OTP_TTL,
-    });
     throw new GatelyAuthError("OTP_INVALID");
   }
 
-  // Consume OTP
-  await kv.delete(KV_KEYS.otp(normalised, type));
-  await kv.delete(attemptsKey);
+  // Redeem the code atomically: if two correct requests race, only one
+  // gets it back from take().
+  const redeemed = await atomic.take(otpKey);
+  if (redeemed !== raw) throw new GatelyAuthError("OTP_INVALID");
+  await atomic.delete(attemptsKey);
 
   // Find or create user
   let user = await db.findOne<User>({

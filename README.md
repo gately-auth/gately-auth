@@ -32,7 +32,7 @@ It ships with:
 - **Email OTP** — 6-digit codes with attempt limiting
 - **OAuth 2.0 / OIDC** — Google, GitHub, and any OIDC provider (PKCE built-in)
 - **Session management** — signed cookies, KV cache, revocation
-- **Rate limiting** — KV-backed sliding window, per-route config
+- **Rate limiting** — atomic per-IP counters in D1 or Durable Objects, per-route config
 - **Plugin system** — extend auth flows without forking
 - **Gately email plugin** — plug into Gately's transactional email platform for instant deliverability, tracking, and suppressions
 - **TypeScript-first** — full type inference, `$Infer.Session` pattern
@@ -213,8 +213,9 @@ Browser / Client
      ▼
 Cloudflare Worker  ←── gately-auth handler
      │
-     ├── D1 Database      users, sessions, accounts, verifications
-     ├── KV Namespace     magic links, OTPs, rate-limit counters, session cache
+     ├── D1 Database      users, sessions, accounts, one-time tokens, rate limits
+     ├── KV Namespace     session cache
+     ├── Durable Objects  optional: one-time tokens and rate limits at high traffic
      └── Gately API       transactional email (magic links, OTPs, password resets)
 ```
 
@@ -273,7 +274,7 @@ export function myPlugin(): GatelyAuthPlugin {
 
 ## Database schema
 
-gately-auth creates four tables prefixed with `ga_` to avoid conflicts with your application tables:
+gately-auth creates five tables prefixed with `ga_` to avoid conflicts with your application tables:
 
 | Table | Purpose |
 |-------|---------|
@@ -281,8 +282,48 @@ gately-auth creates four tables prefixed with `ga_` to avoid conflicts with your
 | `ga_sessions` | Active sessions |
 | `ga_accounts` | OAuth + credential accounts |
 | `ga_verifications` | Email verification tokens |
+| `ga_atomic` | One-time tokens (magic links, OTPs, password resets, OAuth state), attempt counters and rate limits |
 
-Short-lived tokens (magic links, OTPs, rate-limit windows) live in **KV** — not D1 — to keep your database clean and fast.
+### Why one-time tokens aren't in KV
+
+KV is eventually consistent (a write can take up to about 60 seconds to reach
+other locations) and has no atomic read-and-update. A magic link stored in KV
+can be redeemed twice by two quick clicks, and a KV counter under-counts
+requests that arrive at the same time, which lets attackers past rate limits
+and OTP attempt limits.
+
+So gately-auth keeps these in an **atomic store**, where each read-and-delete or
+increment happens in one step:
+
+- **D1 (default).** Used automatically when `db` comes from `createD1Adapter`.
+  Needs the `0002_atomic_store` migration (`gately-auth generate` adds it).
+- **Durable Objects (optional).** Each key gets its own Durable Object close to
+  where it's used. Worth it for high-traffic apps:
+
+```ts
+// worker.ts
+export { GatelyAtomicStore } from "@gately/auth-core/durable-objects";
+import { createDurableObjectAtomicStore } from "@gately/auth-core/durable-objects";
+
+gatelyAuth({ /* ... */ atomic: createDurableObjectAtomicStore(env.AUTH_ATOMIC) });
+```
+
+```toml
+# wrangler.toml
+[[durable_objects.bindings]]
+name = "AUTH_ATOMIC"
+class_name = "GatelyAtomicStore"
+
+[[migrations]]
+tag = "gately-atomic-v1"
+new_sqlite_classes = ["GatelyAtomicStore"]
+```
+
+KV is still used for the session cache, where a short delay is harmless.
+
+**Upgrading from 0.1:** run `gately-auth generate` and then `gately-auth migrate`
+to add the `ga_atomic` table. Magic links, codes and reset links that were sent
+before the upgrade stop working, so users need to request new ones.
 
 ---
 

@@ -82,13 +82,13 @@ export function passkeysPlugin(config: PasskeysPluginConfig): GatelyAuthPlugin {
 
     endpoints: {
       // ── GET registration challenge ────────────────────────────────────────
-      '/passkeys/register/options': async ({ request, session, kv }) => {
+      '/passkeys/register/options': async ({ request, session, atomic }) => {
         if (request.method !== 'POST') throw new GatelyAuthError('METHOD_NOT_ALLOWED');
         if (!session) throw new GatelyAuthError('UNAUTHORIZED');
 
         const challenge = generateRandomString(32);
         const challengeKey = `passkey:register:${session.user.id}`;
-        await kv.set(challengeKey, challenge, { ttl: 300 }); // 5 min TTL
+        await atomic.put(challengeKey, challenge, 300); // 5 min TTL
 
         return Response.json({
           challenge,
@@ -112,7 +112,7 @@ export function passkeysPlugin(config: PasskeysPluginConfig): GatelyAuthPlugin {
       },
 
       // ── Verify registration ────────────────────────────────────────────────
-      '/passkeys/register/verify': async ({ request, session, db, kv }) => {
+      '/passkeys/register/verify': async ({ request, session, db, atomic }) => {
         if (request.method !== 'POST') throw new GatelyAuthError('METHOD_NOT_ALLOWED');
         if (!session) throw new GatelyAuthError('UNAUTHORIZED');
 
@@ -127,7 +127,7 @@ export function passkeysPlugin(config: PasskeysPluginConfig): GatelyAuthPlugin {
 
         // Verify challenge
         const challengeKey = `passkey:register:${session.user.id}`;
-        const storedChallenge = await kv.get(challengeKey);
+        const storedChallenge = await atomic.take(challengeKey);
         if (!storedChallenge) throw new GatelyAuthError('VERIFICATION_TOKEN_EXPIRED', 'Registration challenge expired');
 
         // Decode and verify clientDataJSON
@@ -156,18 +156,17 @@ export function passkeysPlugin(config: PasskeysPluginConfig): GatelyAuthPlugin {
           },
         });
 
-        await kv.delete(challengeKey);
 
         return Response.json({ verified: true });
       },
 
       // ── GET authentication challenge ───────────────────────────────────────
-      '/passkeys/authenticate/options': async ({ request, kv }) => {
+      '/passkeys/authenticate/options': async ({ request, atomic }) => {
         if (request.method !== 'POST') throw new GatelyAuthError('METHOD_NOT_ALLOWED');
 
         const challenge = generateRandomString(32);
         const challengeId = generateId();
-        await kv.set(`passkey:auth:${challengeId}`, challenge, { ttl: 300 });
+        await atomic.put(`passkey:auth:${challengeId}`, challenge, 300);
 
         return Response.json({
           challenge,
@@ -179,7 +178,7 @@ export function passkeysPlugin(config: PasskeysPluginConfig): GatelyAuthPlugin {
       },
 
       // ── Verify authentication ──────────────────────────────────────────────
-      '/passkeys/authenticate/verify': async ({ request, db, kv, options }) => {
+      '/passkeys/authenticate/verify': async ({ request, db, atomic, options }) => {
         if (request.method !== 'POST') throw new GatelyAuthError('METHOD_NOT_ALLOWED');
 
         const body = await request.json() as {
@@ -193,7 +192,7 @@ export function passkeysPlugin(config: PasskeysPluginConfig): GatelyAuthPlugin {
 
         // Verify challenge exists
         const challengeKey = `passkey:auth:${challengeId}`;
-        const storedChallenge = await kv.get(challengeKey);
+        const storedChallenge = await atomic.take(challengeKey);
         if (!storedChallenge) throw new GatelyAuthError('VERIFICATION_TOKEN_EXPIRED', 'Authentication challenge expired');
 
         // Decode clientDataJSON
@@ -225,7 +224,6 @@ export function passkeysPlugin(config: PasskeysPluginConfig): GatelyAuthPlugin {
         // Create session
         const { token } = await createSession(user.id, request, db, options.session);
 
-        await kv.delete(challengeKey);
 
         // Update counter
         await db.update({

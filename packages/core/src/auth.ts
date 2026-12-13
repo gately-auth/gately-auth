@@ -57,6 +57,7 @@ import {
   handleOAuthCallback,
 } from "./providers/oauth.js";
 import { checkRateLimit, buildRateLimitKey } from "./rate-limit.js";
+import { resolveAtomicStore } from "./adapters/atomic.js";
 
 // ── Rate-limit defaults per path ──────────────────────────────────────────────
 
@@ -70,7 +71,10 @@ const DEFAULT_RATE_LIMITS: Record<string, { window: number; max: number }> = {
 
 // ── Main factory ──────────────────────────────────────────────────────────────
 
-export function gatelyAuth(options: GatelyAuthOptions) {
+export function gatelyAuth(userOptions: GatelyAuthOptions) {
+  // Resolve the atomic store once so every provider and plugin shares it.
+  const atomic = resolveAtomicStore(userOptions);
+  const options: GatelyAuthOptions = { ...userOptions, atomic };
   const logger = createLogger(options.logger);
   const basePath = options.basePath ?? "/auth";
   const baseURL = options.baseURL ?? "";
@@ -86,6 +90,7 @@ export function gatelyAuth(options: GatelyAuthOptions) {
     options,
     db: options.db,
     kv: options.kv,
+    atomic,
     secret: options.secret,
     baseURL,
     basePath,
@@ -112,7 +117,7 @@ export function gatelyAuth(options: GatelyAuthOptions) {
     if (!rule) return;
 
     const key = buildRateLimitKey(request, path);
-    await checkRateLimit(options.kv, key, {
+    await checkRateLimit(atomic, key, {
       ...rlConfig,
       customRules,
       path,
@@ -415,6 +420,7 @@ export function gatelyAuth(options: GatelyAuthOptions) {
               url,
               db: options.db,
               kv: options.kv,
+              atomic,
               options,
               session,
             });

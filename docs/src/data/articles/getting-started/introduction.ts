@@ -13,13 +13,13 @@ export const introductionArticle = {
   created_at: '2025-01-01T00:00:00Z',
   updated_at: '2025-01-01T00:00:00Z',
   content: bn([
-    p('gately-auth is a production-grade authentication framework built specifically for Cloudflare Workers. It uses D1 for user and session storage, KV for magic links, OTPs, rate-limit counters, and session caching — all running at the edge without a separate auth server.'),
+    p('gately-auth is a production-grade authentication framework built specifically for Cloudflare Workers. It uses D1 for users, sessions, one-time tokens and rate limits, and KV for session caching — all running at the edge without a separate auth server.'),
 
     h2('Why gately-auth'),
     p('Most auth libraries are designed for Node.js servers. They rely on filesystem access, native crypto modules, or long-running processes. None of those exist on Workers.'),
     p('gately-auth is written from the ground up for the Workers runtime:'),
     bullet('Stores users and sessions in Cloudflare D1 (SQLite at the edge)'),
-    bullet('Uses KV for ephemeral data — OTPs, magic links, rate-limit windows'),
+    bullet('Keeps one-time tokens and rate limits in an atomic store (D1 by default, or Durable Objects), never in eventually consistent KV'),
     bullet('Ships a single fetch handler — mount it on any route in your Worker'),
     bullet('Zero Node.js dependencies — runs natively on the V8 isolate'),
     bullet('Works with Hono, itty-router, or as a standalone Worker'),
